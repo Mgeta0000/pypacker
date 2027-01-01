@@ -1,0 +1,789 @@
+これまでの議論を踏まえ、v4の仕様をまとめます。
+
+今回の方針で特に重要なのは、Pythonのあらゆる動作を解析するのではなく、人間がプログラムの構造・処理順序・データの流れを短時間で理解できるようにすることです。
+
+既存のv3は実用的に動いていますので、その機能を維持し、解析部分を独立したモジュールとして追加する設計をおすすめします。
+
+以下は、そのまま開発仕様書として保存できるMarkdown形式です。
+
+PyProject Markdown Packer v4 仕様書
+
+Version: 4.0（設計案）
+対象環境: Python 3.10以降
+実装方針: Python標準ライブラリを基本とする
+基盤: PyProject Markdown Packer v3
+目的: Pythonプロジェクトの静的解析によるプログラム理解支援
+
+1. 開発目的
+1.1 背景
+
+PyProject Markdown Packer v3は、複数のPythonファイルから構成されるプロジェクトを解析し、Markdown形式で出力するツールである。
+
+v3では以下を実装済みである。
+
+Pythonファイルの自動検出
+ファイル・フォルダ単位の選択
+クラス・関数・import一覧の抽出
+importに基づくファイル間依存関係の抽出
+ソースコード全文のMarkdown化
+フォルダ構造と依存関係を考慮した自動分割
+トークン数の概算と分割提案
+tkinterによるGUI操作
+
+v4では、これらを維持したまま、プログラム内部の処理構造を抽出する。
+
+1.2 基本理念
+
+本ツールは、厳密なプログラム検証ツールではない。
+
+人間およびAIが、Pythonプログラムの構造と処理内容を短時間で理解するための支援ツールである。
+
+設計原則は以下とする。
+
+解析精度よりも実用性を重視する。ただし、誤った情報を確定事項として表示しない。
+静的に判断できる情報を優先する。
+不明な情報は推測せず、明示的に不明とする。
+複雑なPythonの動的機構は原則として追跡しない。
+解析結果から元のソースコードへ容易に戻れるようにする。
+解析結果の冗長化を防ぐ。
+v3の既存機能と操作方法を可能な限り維持する。
+2. v4の機能構成
+
+v4では以下の解析機能を追加する。
+
+ID	機能	内容
+A1	Call Graph	関数・メソッド間の呼び出し関係
+A2	Reverse Call Graph	関数の呼び出し元の逆引き
+A3	Execution Outline	関数内部の処理順序と制御構造
+A4	Simple DFG	変数・引数・戻り値のデータフロー
+A5	Cross-file Calls	ファイル間の関数呼び出し関係
+A6	Unresolved References	解析不能な呼び出しの記録
+A7	Function Summary	関数単位の入力・処理・出力の要約
+
+これらはPythonのastモジュールを利用して実装する。
+
+3. 解析対象
+3.1 対象とする構文
+
+以下のPython構文を解析対象とする。
+
+定義
+FunctionDef
+AsyncFunctionDef
+ClassDef
+代入
+Assign
+AnnAssign
+AugAssign
+NamedExpr
+関数呼び出し
+Call
+Return
+制御構造
+If
+For
+While
+AsyncFor
+With
+AsyncWith
+Match
+Break
+Continue
+その他
+Import
+ImportFrom
+Expr
+Pass
+
+ただし、構文を認識することと、その実行時動作を完全に解析することは区別する。
+
+例えば、AsyncFunctionDefは認識するが、非同期処理の実際の実行順序までは解析しない。
+
+3.2 解析対象外
+
+以下は原則として解析対象外とする。
+
+動的import
+eval()、exec()
+getattr()などによる動的メソッド解決
+デコレータによる実行動作の変更
+メタクラス
+複雑なエイリアス解析
+オブジェクトの副作用追跡
+スレッド間の実行順序
+非同期処理の実行スケジューリング
+実行時の型推論
+実行時の値の推定
+完全なCFG構築
+SSA変換
+例外伝播の解析
+
+これらが検出された場合、必要に応じてunresolvedまたはunsupportedとして記録する。
+
+解析対象外の構文が存在しても、ファイル全体の解析を中断しない。
+
+4. Call Graph
+4.1 目的
+
+関数・メソッドの呼び出し関係を抽出する。
+
+4.2 抽出情報
+
+各呼び出しについて以下を記録する。
+
+項目	内容
+caller	呼び出し元関数
+callee	呼び出し先関数
+file	呼び出し元ファイル
+line	行番号
+column	列番号
+order	構文上の呼び出し順序
+resolution	呼び出し先の解決状態
+
+resolutionは以下の値を持つ。
+
+resolved
+unresolved
+external
+ambiguous
+
+resolvedは静的に一意の呼び出し先を特定できた場合に限る。
+
+4.3 呼び出し先の解決
+
+v4では以下を対象とする。
+
+同一モジュール内の関数
+明示的にimportされた関数
+モジュール名を指定した関数呼び出し
+同一クラス内のself.method()、cls.method()の単純なケース
+静的にクラスが特定できる単純なインスタンス呼び出し
+
+ただし、継承やメソッドの上書きなどにより呼び出し先が確定できない場合は、無理に解決しない。
+
+4.4 出力例
+main.py::main()
+  L12: load_data()       → loader.py::load_data
+  L13: process(data)     → processor.py::process
+  L14: save_data(result) → storage.py::save_data
+
+
+呼び出し関係は、循環参照を許す有向グラフとして保持する。
+
+再帰的な展開による無限ループは防止する。
+
+5. Reverse Call Graph
+5.1 目的
+
+特定の関数を呼び出している箇所を一覧する。
+
+5.2 実装
+
+Call Graphの辺を逆方向に参照することで生成する。
+
+別途AST解析を実行する必要はない。
+
+5.3 出力例
+FactStore.add()
+
+Called by:
+  pipeline.py::run()
+  rule_engine.py::apply()
+  tests/test_fact_store.py::test_add()
+
+
+解析対象に含まれないファイルからの呼び出しは検出できないため、結果は解析対象範囲内のものとする。
+
+6. Execution Outline
+6.1 目的
+
+関数内部の処理順序と制御構造を、人間が読みやすい階層形式で表示する。
+
+6.2 基本仕様
+
+以下を抽出する。
+
+関数呼び出し
+代入
+条件分岐
+ループ
+return
+break / continue
+with
+match / case
+
+ソースコードの構造を維持しながら、処理の概要を表示する。
+
+6.3 出力例
+
+対象コード：
+
+def process(items):
+    results = []
+
+    for item in items:
+        if item.valid:
+            value = calculate(item)
+            results.append(value)
+
+    return results
+
+
+解析結果：
+
+process(items)
+
+  results = []
+
+  FOR item IN items
+    IF item.valid
+      value = calculate(item)
+      results.append(value)
+
+  RETURN results
+
+6.4 注意事項
+
+この出力は、実際に通過した実行経路を表すものではない。
+
+条件分岐やループを含む場合は、実行可能な構造を表す。
+
+また、呼び出し順序はソースコードの構文に基づく。
+
+必要に応じて、ネストした式の評価順序も考慮する。
+
+7. Simple DFG
+7.1 目的
+
+関数内部でのデータの生成、変換、利用、返却を追跡する。
+
+完全なデータ依存解析は行わない。
+
+7.2 解析対象
+
+以下の関係を抽出する。
+
+引数から変数への伝播
+変数から関数引数への伝播
+関数戻り値から変数への伝播
+演算による値の生成
+returnによる値の返却
+7.3 出力例
+
+対象コード：
+
+def process(data):
+    x = normalize(data)
+    y = calculate(x)
+    return y
+
+
+DFG：
+
+data
+  → normalize()
+  → x
+  → calculate()
+  → y
+  → return
+
+7.4 分岐の扱い
+
+例えば、
+
+x = normalize(data)
+
+if flag:
+    x = adjust(x)
+
+return x
+
+
+では、return xの値は分岐条件に依存する。
+
+v4では、完全なSSA変換は行わない。
+
+代わりに、
+
+x ← normalize(data)
+
+IF flag:
+  x ← adjust(x)
+
+RETURN x
+  possible definitions:
+    normalize(data)
+    adjust(x)
+
+
+のように、可能性のある定義を表示する。
+
+ただし、分岐をまたぐ定義元の完全な解析は保証しない。
+
+初期実装では、必要に応じてconditionalという属性を付与する。
+
+7.5 副作用
+
+以下のコード：
+
+a = []
+b = a
+b.append(10)
+
+
+について、aが参照するオブジェクトの変更は追跡しない。
+
+ただし、
+
+b ← a
+b.append(10) [side effect not analyzed]
+
+
+という情報は記録できる。
+
+副作用があると断定できない場合は、単に「呼び出しによる状態変更は未解析」と表示する。
+
+8. Cross-file Calls
+8.1 目的
+
+複数のPythonファイルをまたぐ呼び出し関係を抽出する。
+
+8.2 実装方法
+
+v3のimport解析を利用する。
+
+処理は以下の順序とする。
+
+全ファイルから定義情報を収集
+モジュール名とファイルの対応表を構築
+import情報を解析
+関数呼び出しを収集
+静的に解決可能な呼び出し先を対応付ける
+8.3 出力例
+main.py::main()
+  → pipeline.py::run()
+  → fact/fact_store.py::FactStore.add()
+
+
+この表示は呼び出し関係を表すものであり、必ずしも実行順序を意味しない。
+
+9. Function Summary
+9.1 目的
+
+各関数について、入力・処理・出力を簡潔に整理する。
+
+v4の中心機能とする。
+
+9.2 出力形式
+Function: processor.py::process
+
+Location:
+  processor.py:25
+
+Inputs:
+  data
+  config
+
+Processing:
+  1. normalize(data) → x
+  2. calculate(x, config) → y
+  3. validate(y) → result
+
+Output:
+  result
+
+Calls:
+  normalize()
+  calculate()
+  validate()
+
+Called by:
+  main.py::main()
+
+9.3 要約生成方針
+
+v4では、自然言語による意味推定は行わない。
+
+要約はASTから抽出した構造情報に基づいて生成する。
+
+したがって、
+
+x = calculate(data)
+
+
+を、
+
+「データを分析して信頼度を計算する」
+
+などと勝手に解釈しない。
+
+代わりに、
+
+calculate(data) → x
+
+
+と表示する。
+
+関数名や変数名から処理内容を推測するのは、Markdownを受け取ったCopilot側に任せる。
+
+10. Unresolved References
+10.1 目的
+
+解析できなかった呼び出しを明示する。
+
+10.2 出力例
+Unresolved Calls
+
+processor.py::run()
+
+  L45: getattr(obj, method_name)
+       reason: dynamic attribute access
+
+  L52: callback(data)
+       reason: indirect function call
+
+10.3 方針
+
+解析不能な呼び出しについて、無理に呼び出し先を推定しない。
+
+ただし、すべての外部ライブラリ呼び出しを警告として表示すると情報量が増えすぎる。
+
+そのため、外部呼び出しと解析不能な呼び出しは区別する。
+
+11. 内部データ構造
+
+v4では、解析結果をMarkdown文字列として直接生成しない。
+
+一度、構造化された中間表現を構築する。
+
+概念的には以下の形式とする。
+
+ProjectAnalysis
+    modules
+    functions
+    classes
+    imports
+    calls
+    dataflows
+    unresolved
+
+
+各関数については、
+
+FunctionInfo
+    id
+    name
+    file
+    line
+    signature
+    parameters
+    calls
+    execution_outline
+    dataflow
+    returns
+
+
+を保持する。
+
+各呼び出しについては、
+
+CallInfo
+    caller_id
+    callee_id
+    expression
+    file
+    line
+    column
+    order
+    resolution
+
+
+を保持する。
+
+DFGについては、
+
+DataFlowEdge
+    source
+    target
+    operation
+    file
+    line
+    conditional
+
+
+を基本構造とする。
+
+同名変数の区別が必要なため、内部では変数名だけでなく、関数スコープや定義位置も識別情報に含める。
+
+12. Markdown出力
+12.1 出力構成
+
+v4では以下のセクションを追加する。
+
+# Python Project Source Bundle
+
+1. 概要
+2. ファイル一覧
+3. ファイル間依存関係
+4. クラス・関数・import一覧
+
+5. プログラム入口候補
+6. Call Graph
+7. Reverse Call Graph
+8. Function Summary
+9. Execution Outline
+10. Simple DFG
+11. Unresolved References
+
+12. ソースコード全文
+
+12.2 分割出力
+
+v3の自動分割機能を維持する。
+
+分割出力時には、
+
+INDEXファイル
+
+プロジェクト概要
+ファイル一覧
+ファイル間依存関係
+プログラム入口候補
+Call Graph概要
+Reverse Call Graph概要
+分割ファイル案内
+
+各PARTファイル
+
+対象ファイルの関数一覧
+Function Summary
+Execution Outline
+Simple DFG
+対象ソースコード全文
+
+を基本構成とする。
+
+INDEXから各PARTの該当関数を探しやすいよう、ファイル名と関数識別子を共通化する。
+
+また、解析情報の増加を考慮し、v4ではトークン数の概算に解析結果の文字数も含める。
+
+13. GUI
+
+v3のGUIを維持し、解析項目を追加する。
+
+追加するチェック項目：
+
+解析情報
+
+[x] Call Graph
+[x] Reverse Call Graph
+[x] Function Summary
+[x] Execution Outline
+[x] Simple DFG
+[x] Unresolved References
+
+
+従来の以下の項目も維持する。
+
+概要
+ファイル一覧
+ファイル間依存関係
+クラス・関数・import一覧
+ソースコード全文
+
+解析機能は個別に有効・無効を切り替えられるようにする。
+
+14. プログラム構成
+
+v3は単一Pythonファイルで構成されている。
+
+v4では解析処理が増えるため、内部を分離する。
+
+推奨構成：
+
+pyproject_packer/
+    __init__.py
+
+    main.py
+    gui.py
+
+    analyzer/
+        __init__.py
+        definitions.py
+        imports.py
+        call_graph.py
+        execution.py
+        dataflow.py
+        summary.py
+
+    model/
+        __init__.py
+        analysis_model.py
+
+    exporter/
+        __init__.py
+        markdown.py
+        splitter.py
+
+    tests/
+        test_call_graph.py
+        test_execution.py
+        test_dataflow.py
+        test_export.py
+
+
+ただし、これは内部構造の推奨案である。
+
+利用者向けには、従来どおり単一の起動スクリプトからGUIを起動できるようにする。
+
+15. 開発順序
+
+既存機能への影響を最小限にするため、以下の順序で実装する。
+
+Phase	内容
+V4-1	内部解析モデルの整備
+V4-2	Call Graph / Reverse Call Graph
+V4-3	Execution Outline
+V4-4	Simple DFG
+V4-5	Function Summary
+V4-6	Markdown統合
+V4-7	GUI統合
+V4-8	分割出力・テスト・安定化
+
+各Phaseは独立してテスト可能な構成とする。
+
+16. テスト方針
+
+最低限、以下のケースを検証する。
+
+Call Graph
+同一ファイル内の関数呼び出し
+別ファイルの関数呼び出し
+クラスメソッドの呼び出し
+再帰呼び出し
+呼び出し先不明
+同名関数の識別
+Execution Outline
+単純な逐次処理
+if / elif / else
+for / while
+break / continue
+return
+match / case
+ネストした制御構造
+Simple DFG
+単純な代入
+関数引数
+関数戻り値
+算術演算
+再代入
+条件付き代入
+解析対象外の副作用
+出力
+単一Markdown出力
+分割Markdown出力
+解析対象ファイルの選択
+ソースコードを含まない出力
+大規模プロジェクトでの分割
+v3との互換性
+17. 非機能要件
+17.1 安全性
+
+解析対象のPythonコードは実行しない。
+
+解析にはast.parse()などの標準ライブラリを使用する。
+
+17.2 耐障害性
+
+一部のファイルに構文エラーがあっても、他のファイルの解析を継続する。
+
+解析不能な情報は警告として記録する。
+
+17.3 再現性
+
+同一のソースコードと解析設定から、同一の解析結果を生成する。
+
+ただし、生成日時などの実行時メタデータは除く。
+
+17.4 可読性
+
+解析結果には、可能な限り以下を付与する。
+
+ファイル名
+関数名
+行番号
+呼び出し関係
+データの入力元と出力先
+17.5 性能
+
+解析対象コードの実行は行わない。
+
+解析情報はファイル単位で収集し、プロジェクト全体の呼び出し関係を構築する。
+
+同じASTを繰り返し解析することは避ける。
+
+18. 将来の拡張候補
+
+以下はv4の実装対象外とする。
+
+完全なCFG
+SSA形式によるデータフロー解析
+関数間の詳細DFG
+副作用解析
+動的呼び出しの高度な解決
+実行トレースとの統合
+Mermaidによるグラフ表示
+JSON形式での解析結果出力
+差分解析
+変更影響範囲の推定
+
+これらはv4の運用結果を見て判断する。
+
+19. v4の完成条件
+
+以下を満たした時点でv4完成とする。
+
+v3の既存機能が維持されている。
+関数呼び出し関係を抽出できる。
+呼び出し元を逆引きできる。
+関数内部の処理順序を表示できる。
+単純なデータフローを表示できる。
+関数ごとの入力・処理・出力を要約できる。
+解析不能な箇所を明示できる。
+解析結果をMarkdownに出力できる。
+従来の構造分割機能が利用できる。
+解析対象のPythonコードを実行しない。
+20. 最終的な設計方針
+
+PyProject Markdown Packer v4は、Pythonプログラムの完全な静的解析を目的としない。
+
+目標は、以下の問いに短時間で答えられるようにすることである。
+
+このプログラムはどこから始まるのか。
+この関数はどこから呼ばれるのか。
+この関数は何を呼び出しているのか。
+この関数の内部では、どのような順序で処理が行われるのか。
+このデータはどこから来たのか。
+このデータはどの処理に渡されるのか。
+この関数は何を返すのか。
+詳しく調べるには、どのファイルの何行目を読めばよいのか。
+
+「完全に解析すること」ではなく、「人間がソースコードを読む時間を減らすこと」を最優先とする。
+
+私からの補足
+
+今回の仕様で、特に大切にしたい点が2つあります。
+
+第一に、v3を壊さないことです。
+
+現在のv3はすでに実用段階にあります。v4の解析機能は、既存のファイル収集・依存関係解析・Markdown出力をできるだけ再利用する構造にします。
+
+第二に、解析結果を過剰に詳しくしないことです。
+
+DFGやCall Graphを詳細に出力しすぎると、結局ソースコードを読むのと変わらなくなります。
+
+そのため、v4ではFunction Summaryを中心に据え、Call GraphとDFGはそれを補助する情報として配置するのがよいと考えます。
+
+この仕様なら、LOGNETのような複数モジュールからなるプロジェクトでも、**「まず全体を把握し、気になる関数だけ掘り下げる」**という使い方ができます。
+
+次の開発段階は V4-1：内部解析モデルの整備 です。ここで解析結果のデータ構造を固めておけば、後続のCall Graph、Execution Outline、DFGを無理なく追加できます。
